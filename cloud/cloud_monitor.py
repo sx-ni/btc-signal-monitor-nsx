@@ -1,6 +1,10 @@
 """
-BTC 短线信号监控 —— 云端兜底版（GitHub Actions 每 5 分钟跑一次）
-数据源：币安公开 REST API（不需要 Key）
+BTC 趋势跟踪监控 —— 云端兜底版（GitHub Actions 每 5 分钟跑一次）
+策略核心：不猜底摸顶，只跟趋势
+  1) 4小时图定方向：价格 > MA50 只做多，< MA50 只做空，纠缠 = 空仓
+  2) 1小时图找入场：突破近20根K线高/低点才进场
+  3) 风控：止损 = 2倍ATR，单笔风险 = 账户5%，杠杆建议5x
+  4) 持仓：移动止盈跟踪，让利润跑
 推送：Server酱（微信）
 """
 import json
@@ -10,77 +14,48 @@ import urllib.request
 import urllib.parse
 from datetime import datetime, timezone, timedelta
 
-# ============ 配置 ============
+# ============ 策略参数 ============
 SYMBOL = "BTCUSDT"
-INTERVALS = ["1h"]                      # 云端只看大周期1h
-KLINE_LIMIT = 100
-SIGNAL_THRESHOLD = 3                    # 3项共振才推
-RSI_OVERSOLD = 35
-RSI_OVERBOUGHT = 65
-MA_FAST = 5
-MA_SLOW = 20
-MACD_FAST = 12
-MACD_SLOW = 26
-MACD_SIGNAL = 9
-BB_PERIOD = 20
-BB_STD = 2.0
-COOLDOWN_SEC = 3600                     # 1小时冷却
+TREND_INTERVAL = "4h"          # 大周期定方向
+ENTRY_INTERVAL = "1h"          # 小周期找入场
+TREND_MA_PERIOD = 50           # 趋势均线
+BREAKOUT_PERIOD = 20           # 突破窗口（近N根K线高/低）
+ATR_PERIOD = 14                # ATR 周期
+ATR_STOP_MULT = 2.0            # 止损 = N倍ATR
+RISK_PER_TRADE = 0.05          # 单笔风险 5%
+LEVERAGE = 5                    # 建议杠杆
+KLINE_LIMIT = 120
+COOLDOWN_SEC = 7200            # 同方向信号冷却2小时（趋势单不能频繁进出）
 
 BINANCE_BASE = "https://data-api.binance.vision"
 SERVERCHAN_URL = "https://sctapi.ftqq.com"
 SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "")
 STATE_FILE = "state.json"
 
-def sma(vals, period):
+
+def ema_arr(vals, period):
     if len(vals) < period:
         return None
-    return sum(vals[-period:]) / period
-
-def rsi(closes, period=14):
-    if len(closes) < period + 1:
-        return None
-    gains, losses = [], []
-    for i in range(1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        gains.append(max(d, 0))
-        losses.append(max(-d, 0))
-    avg_g = sum(gains[-period:]) / period
-    avg_l = sum(losses[-period:]) / period
-    if avg_l == 0:
-        return 100
-    rs = avg_g / avg_l
-    return 100 - 100 / (1 + rs)
-
-def ema_series(vals, period):
     k = 2 / (period + 1)
     e = sum(vals[:period]) / period
-    out = [e]
     for v in vals[period:]:
         e = v * k + e * (1 - k)
-        out.append(e)
-    return out
+    return e
 
-def macd(closes):
-    if len(closes) < MACD_SLOW + MACD_SIGNAL:
-        return None, None
-    ef = ema_series(closes, MACD_FAST)
-    es = ema_series(closes, MACD_SLOW)
-    diff = len(es) - len(ef)
-    ef = ef[diff:]
-    macd_line = [a - b for a, b in zip(ef, es)]
-    sig = ema_series(macd_line, MACD_SIGNAL)
-    h_now = macd_line[-1] - sig[-1]
-    h_prev = macd_line[-2] - sig[-2] if len(macd_line) >= 2 else 0
-    return h_prev, h_now
 
-def bollinger(closes):
-    if len(closes) < BB_PERIOD:
-        return None, None
-    window = closes[-BB_PERIOD:]
-    mid = sum(window) / BB_PERIOD
-    var = sum((x - mid) ** 2 for x in window) / BB_PERIOD
-    std = var ** 0.5
-    return mid + BB_STD * std, mid - BB_STD * std
+def atr(candles, period=14):
+    """平均真实波幅，返回占价格的百分比"""
+    if len(candles) < period + 1:
+        return None
+    trs = []
+    for i in range(1, len(candles)):
+        h = candles[i]["high"]
+        l = candles[i]["low"]
+        pc = candles[i - 1]["close"]
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        trs.append(tr)
+    return sum(trs[-period:]) / period
+
 
 def get_klines(interval):
     url = f"{BINANCE_BASE}/api/v3/klines?symbol={SYMBOL}&interval={interval}&limit={KLINE_LIMIT}"
@@ -88,48 +63,72 @@ def get_klines(interval):
     with urllib.request.urlopen(req, timeout=15) as r:
         data = json.loads(r.read())
     candles = []
-    for k in data[:-1]:
-        candles.append({"close": float(k[4])})
+    for k in data:
+        candles.append({
+            "time": k[0],
+            "open": float(k[1]),
+            "high": float(k[2]),
+            "low": float(k[3]),
+            "close": float(k[4]),
+        })
     return candles
 
-def detect_signal(candles):
-    closes = [c["close"] for c in candles]
-    price = closes[-1]
-    ma_f = sma(closes, MA_FAST)
-    ma_s = sma(closes, MA_SLOW)
-    ma_f_prev = sma(closes[:-1], MA_FAST)
-    ma_s_prev = sma(closes[:-1], MA_SLOW)
-    r = rsi(closes)
-    h_prev, h_now = macd(closes)
-    bb_up, bb_dn = bollinger(closes)
-    long_hits, short_hits, reasons = [], [], []
 
-    if ma_f and ma_s and ma_f_prev and ma_s_prev:
-        if ma_f_prev <= ma_s_prev and ma_f > ma_s:
-            long_hits.append("MA金叉"); reasons.append("MA金叉")
-        elif ma_f_prev >= ma_s_prev and ma_f < ma_s:
-            short_hits.append("MA死叉"); reasons.append("MA死叉")
-    if r is not None:
-        if r < RSI_OVERSOLD:
-            long_hits.append("RSI超卖"); reasons.append(f"RSI={r:.0f}")
-        elif r > RSI_OVERBOUGHT:
-            short_hits.append("RSI超买"); reasons.append(f"RSI={r:.0f}")
-    if h_prev is not None and h_now is not None:
-        if h_prev <= 0 < h_now:
-            long_hits.append("MACD翻红"); reasons.append("MACD翻红")
-        elif h_prev >= 0 > h_now:
-            short_hits.append("MACD翻绿"); reasons.append("MACD翻绿")
-    if bb_up and bb_dn:
-        if price <= bb_dn:
-            long_hits.append("触布林下轨"); reasons.append("触布林下轨")
-        elif price >= bb_up:
-            short_hits.append("触布林上轨"); reasons.append("触布林上轨")
+def analyze():
+    """返回趋势方向和入场信号"""
+    trend_kl = get_klines(TREND_INTERVAL)
+    entry_kl = get_klines(ENTRY_INTERVAL)
 
-    if len(long_hits) >= SIGNAL_THRESHOLD:
-        return "LONG", price, reasons
-    if len(short_hits) >= SIGNAL_THRESHOLD:
-        return "SHORT", price, reasons
-    return None, price, reasons
+    closes_trend = [c["close"] for c in trend_kl]
+    ma50 = ema_arr(closes_trend, TREND_MA_PERIOD)
+    price_now = closes_trend[-1]
+
+    # 第1步：定方向
+    if ma50 is None:
+        return None, "趋势数据不足"
+    if price_now > ma50 * 1.002:       # 价格明显在均线上方
+        trend = "LONG"
+    elif price_now < ma50 * 0.998:     # 明显在下方
+        trend = "SHORT"
+    else:
+        trend = "NEUTRAL"              # 均线纠缠，不交易
+
+    # 第2步：找入场突破
+    recent = entry_kl[-(BREAKOUT_PERIOD + 1):-1]   # 排除当前这根
+    if len(recent) < BREAKOUT_PERIOD:
+        return trend, "入场数据不足"
+    upper = max(c["high"] for c in recent)
+    lower = min(c["low"] for c in recent)
+    entry_price = entry_kl[-1]["close"]
+
+    # 第3步：算止损和仓位
+    a = atr(entry_kl, ATR_PERIOD)
+    if a is None:
+        return trend, "ATR不足"
+    stop_dist_pct = (ATR_STOP_MULT * a) / entry_price
+
+    signal = None
+    detail = {}
+    if trend == "LONG" and entry_price > upper:
+        signal = "LONG"
+        stop_price = entry_price - ATR_STOP_MULT * a
+        detail = {"entry": entry_price, "stop": stop_price,
+                  "target": f"止损距离 {stop_dist_pct*100:.1f}%",
+                  "reason": f"突破{BREAKOUT_PERIOD}根1h高点 {upper:.0f}"}
+    elif trend == "SHORT" and entry_price < lower:
+        signal = "SHORT"
+        stop_price = entry_price + ATR_STOP_MULT * a
+        detail = {"entry": entry_price, "stop": stop_price,
+                  "target": f"止损距离 {stop_dist_pct*100:.1f}%",
+                  "reason": f"跌破{BREAKOUT_PERIOD}根1h低点 {lower:.0f}"}
+
+    info = {
+        "trend": trend, "price": entry_price, "ma50": ma50,
+        "upper": upper, "lower": lower, "atr_pct": stop_dist_pct * 100,
+        "signal": signal, "detail": detail,
+    }
+    return signal, info
+
 
 def push(title, desp):
     if not SERVERCHAN_KEY:
@@ -144,36 +143,65 @@ def push(title, desp):
     except Exception as e:
         print("推送失败:", e)
 
-def main():
-    now = time.time()
-    state = {"LONG": 0, "SHORT": 0}
+
+def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            state = json.load(f)
+            return json.load(f)
+    return {"LONG": 0, "SHORT": 0}
 
-    print(f"=== BTC云端监控 {datetime.now().isoformat()} ===")
-    for iv in INTERVALS:
-        try:
-            candles = get_klines(iv)
-            if len(candles) < MA_SLOW + 5:
-                continue
-            signal, price, reasons = detect_signal(candles)
-            print(f"[{iv}] 价格={price} 信号={signal} 原因={reasons}")
-            if signal:
-                if now - state.get(signal, 0) < COOLDOWN_SEC:
-                    print(f"[{iv}] 在冷却期")
-                    continue
-                state[signal] = now
-                with open(STATE_FILE, "w", encoding="utf-8") as f:
-                    json.dump(state, f)
-                direction = "🟢 做多" if signal == "LONG" else "🔴 做空"
-                tz = timezone(timedelta(hours=8))
-                time_str = datetime.fromtimestamp(now, tz).strftime("%H:%M")
-                title_msg = f"{direction} BTC {price:.0f} [{iv}]"
-                desp = f"**BTC短线提醒**\n\n- 方向：{direction}\n- 周期：{iv}\n- 价格：{price:.2f}\n- 时间：{time_str}\n- 共振：{', '.join(reasons)}\n\n> 仅供参考"
-                push(title_msg, desp)
-        except Exception as e:
-            print(f"[{iv}] 出错: {e}")
+
+def main():
+    now = time.time()
+    state = load_state()
+    print(f"=== BTC趋势监控 {datetime.now().isoformat()} ===")
+
+    try:
+        signal, info = analyze()
+        if signal is None:
+            print(f"无信号: 趋势={info.get('trend')} 价格={info.get('price')}")
+            return
+
+        if now - state.get(signal, 0) < COOLDOWN_SEC:
+            print(f"{signal} 在冷却期")
+            return
+        state[signal] = now
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+        d = info["detail"]
+        direction = "🟢 做多" if signal == "LONG" else "🔴 做空"
+        tz = timezone(timedelta(hours=8))
+        time_str = datetime.fromtimestamp(now, tz).strftime("%m-%d %H:%M")
+        stop_dist = d["target"].replace("止损距离 ", "").replace("%", "")
+        stop_dist = float(stop_dist) / 100
+
+        # 仓位计算：账户1万U示例
+        account = 10000
+        position = (account * RISK_PER_TRADE) / stop_dist
+        leverage_pos = position / LEVERAGE
+
+        title_msg = f"{direction} BTC突破 {info['price']:.0f}"
+        desp = f"""**BTC趋势信号（不猜底，只跟趋势）**
+
+- 方向：{direction}
+- 时间：{time_str}
+- 入场价：{info['price']:.2f} USDT
+- 止损价：{d['stop']:.2f} USDT（{d['target']}）
+- 触发原因：{d['reason']}
+- 大周期趋势：{info['trend']}（4h价vs MA50={info['ma50']:.0f}）
+
+**仓位建议（按1万U账户算）**
+- 单笔风险：总资金5% = 500U
+- 建议仓位：{position:.0f} U 名义
+- 建议杠杆：{LEVERAGE}x（占用保证金 {leverage_pos:.0f} U）
+
+> 移动止盈：浮盈达1倍ATR后，止损上移至成本价；再涨1倍ATR，止损再跟移。
+> 仅供参考，不构成投资建议"""
+        push(title_msg, desp)
+    except Exception as e:
+        print("出错:", e)
+
 
 if __name__ == "__main__":
     main()
